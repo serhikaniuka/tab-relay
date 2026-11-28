@@ -5,28 +5,30 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { openDb } = require('../src/db');
-const { createApp, REDELIVER_MS } = require('../src/app');
+const { REDELIVER_MS } = require('../src/app');
+const { startServer } = require('./helpers');
 
-const TOKEN = 'test-token';
-let server, base, offlineDir, clock = 1_700_000_000_000;
+// The server runs as in production: HTTPS, client certificate required (test/helpers.js).
+let srv, base, offlineDir, clock = 1_700_000_000_000;
 const MAX_OFFLINE = 64 * 1024;
+const fetch = (url, opts) => srv.fetch(url, opts);
 
 before(async () => {
   offlineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tab-relay-test-'));
-  const app = createApp({ db: openDb(':memory:'), token: TOKEN, now: () => clock, offlineDir, maxOfflineBytes: MAX_OFFLINE, metaFetch: false });
-  server = app.listen(0, '127.0.0.1');
-  await new Promise((r) => server.once('listening', r));
-  base = `http://127.0.0.1:${server.address().port}`;
+  srv = await startServer({ db: openDb(':memory:'), now: () => clock, offlineDir, maxOfflineBytes: MAX_OFFLINE, metaFetch: false });
+  base = srv.base;
 });
-after(() => {
-  server.close();
+after(async () => {
+  await srv.close();
   fs.rmSync(offlineDir, { recursive: true, force: true });
 });
 
-async function api(method, path, body, token = TOKEN) {
+// creds: undefined = the "tester" client cert, null = no certificate.
+async function api(method, path, body, creds) {
   const res = await fetch(base + path, {
     method,
-    headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+    creds,
+    headers: { 'content-type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const text = await res.text();
@@ -41,16 +43,19 @@ function state(machine, email, tabs) {
   };
 }
 
-test('serves the web UI and health without auth', async () => {
-  const ui = await api('GET', '/', undefined, null);
+test('serves the web UI and health to a client certificate', async () => {
+  const ui = await api('GET', '/');
   assert.equal(ui.status, 200);
   assert.match(ui.body, /Tab Relay/);
-  assert.equal((await api('GET', '/api/health', undefined, null)).status, 200);
+  assert.equal((await api('GET', '/api/health')).status, 200);
+  assert.deepEqual((await api('GET', '/api/whoami')).body, { auth: 'mtls', name: 'tester' });
 });
 
-test('rejects API calls without a valid token', async () => {
-  assert.equal((await api('GET', '/api/tree', undefined, null)).status, 401);
-  assert.equal((await api('GET', '/api/tree', undefined, 'wrong')).status, 401);
+test('without a client certificate nothing is reachable, not even the UI, health or a bearer token', async () => {
+  await assert.rejects(api('GET', '/', undefined, null));
+  await assert.rejects(api('GET', '/api/health', undefined, null));
+  await assert.rejects(fetch(`${base}/api/tree`, { creds: null, headers: { authorization: 'Bearer anything' } }));
+  await assert.rejects(fetch(`${base}/api/tree?token=anything`, { creds: null }));
 });
 
 test('state push builds the tree', async () => {
@@ -249,7 +254,7 @@ const MHTML = [
 async function upload(clientId, query, body = MHTML, headers = {}) {
   const res = await fetch(`${base}/api/clients/${clientId}/offline?${new URLSearchParams(query)}`, {
     method: 'POST',
-    headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'multipart/related', ...headers },
+    headers: { 'content-type': 'multipart/related', ...headers },
     body,
   });
   return { status: res.status, body: await res.json() };
@@ -365,22 +370,20 @@ test('archive restore: grouped by source window, removed from archive after a su
   assert.equal((await api('POST', '/api/archive/restore', { ids, targetClientId: 'nope' })).status, 404);
 });
 
-test('offline view/raw/download: token via header or query param only on those routes', async () => {
+test('offline view/raw/download: client certificate only, links carry no token', async () => {
   const { id } = (await api('GET', '/api/offline')).body.items[0];
 
-  let res = await fetch(`${base}/api/offline/${id}/view`);
-  assert.equal(res.status, 401);
-  res = await fetch(`${base}/api/offline/${id}/view?token=wrong`);
-  assert.equal(res.status, 401);
+  await assert.rejects(fetch(`${base}/api/offline/${id}/view`, { creds: null }));
+  let res;
 
   // Raw archive as multipart/related.
-  res = await fetch(`${base}/api/offline/${id}/raw?token=${TOKEN}`);
+  res = await fetch(`${base}/api/offline/${id}/raw`);
   assert.equal(res.status, 200);
   assert.match(res.headers.get('content-type'), /^multipart\/related/);
   assert.equal(await res.text(), MHTML);
 
   // Rendered view: unpacked HTML, sandboxed, references rewritten to parts of the same copy.
-  res = await fetch(`${base}/api/offline/${id}/view?token=${TOKEN}`);
+  res = await fetch(`${base}/api/offline/${id}/view`);
   assert.equal(res.status, 200);
   assert.match(res.headers.get('content-type'), /^text\/html/);
   assert.match(res.headers.get('content-security-policy'), /sandbox/);
@@ -388,8 +391,8 @@ test('offline view/raw/download: token via header or query param only on those r
   const html = await res.text();
   assert.match(html, /<h1>Hello offline ü<\/h1>/);
   assert.match(html, /<base href="https:\/\/example.com\/a">/);
-  const res1 = `${base}/api/offline/${id}/res/1?token=${TOKEN}`;
-  const res2 = `${base}/api/offline/${id}/res/2?token=${TOKEN}`;
+  const res1 = `${base}/api/offline/${id}/res/1`;
+  const res2 = `${base}/api/offline/${id}/res/2`;
   assert.ok(html.includes(`href="${res1}"`), 'stylesheet cid: rewritten');
   assert.ok(html.includes(`src="${res2}"`), 'image URL (&amp;-escaped in HTML) rewritten');
   assert.ok(html.includes('href="/next"'), 'ordinary links untouched');
@@ -400,21 +403,19 @@ test('offline view/raw/download: token via header or query param only on those r
   res = await fetch(res2);
   assert.equal(res.headers.get('content-type'), 'image/png');
   assert.equal(await res.text(), 'PNGDATA');
-  assert.equal((await fetch(`${base}/api/offline/${id}/res/99?token=${TOKEN}`)).status, 404);
+  assert.equal((await fetch(`${base}/api/offline/${id}/res/99`)).status, 404);
 
-  res = await fetch(`${base}/api/offline/${id}/download?token=${TOKEN}`);
+  res = await fetch(`${base}/api/offline/${id}/download`);
   assert.equal(res.status, 200);
   assert.match(res.headers.get('content-disposition'), /attachment; filename=.*\.mhtml/);
 
-  // The query token is not accepted elsewhere.
-  assert.equal((await fetch(`${base}/api/tree?token=${TOKEN}`)).status, 401);
-  assert.equal((await fetch(`${base}/api/offline?token=${TOKEN}`)).status, 401);
-  assert.equal((await fetch(`${base}/api/offline/9999/view?token=${TOKEN}`)).status, 404);
+  assert.ok(!html.includes('token='), 'no credentials in rewritten links');
+  assert.equal((await fetch(`${base}/api/offline/9999/view`)).status, 404);
 });
 
 test('offline view falls back to the raw file when it is not a parseable archive', async () => {
   const up = await upload('mac-1', { tabId: 101 }, 'just some bytes');
-  const res = await fetch(`${base}/api/offline/${up.body.id}/view?token=${TOKEN}`);
+  const res = await fetch(`${base}/api/offline/${up.body.id}/view`);
   assert.equal(res.status, 200);
   assert.match(res.headers.get('content-type'), /^multipart\/related/);
   assert.equal((await api('DELETE', `/api/offline/${up.body.id}`)).status, 200);
@@ -529,10 +530,10 @@ test('DELETE /api/clients/:id removes the client, its tabs and commands; keeps a
   assert.equal(item.offline.id, up.body.id);
   const copy = (await api('GET', '/api/offline')).body.items.find((o) => o.id === up.body.id);
   assert.equal(copy.source.machine, 'devbox');
-  assert.equal((await fetch(`${base}/api/offline/${up.body.id}/raw?token=${TOKEN}`)).status, 200);
+  assert.equal((await fetch(`${base}/api/offline/${up.body.id}/raw`)).status, 200);
 
   assert.equal((await api('DELETE', '/api/clients/dup-stale')).status, 404);
-  assert.equal((await api('DELETE', '/api/clients/dup-stale', undefined, null)).status, 401);
+  await assert.rejects(api('DELETE', '/api/clients/dup-stale', undefined, null));
   // A removed client that comes back simply re-registers.
   await api('POST', '/api/clients/dup-stale/state', { machine: 'devbox', windows: [] });
   assert.equal((await api('DELETE', '/api/clients/dup-stale')).status, 200);

@@ -2,10 +2,17 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-Tab Relay moves Chrome tabs between machines and profiles over a LAN. Three parts:
+Tab Relay moves Chrome tabs between machines and profiles, from any network. Three parts:
 - `server/`: Node.js (CommonJS) + Express 5 + better-sqlite3. It also serves the static web UI from `server/public/`.
 - `extension/`: Chrome MV3 extension (plain JS, no build step), one instance per Chrome profile.
 - `server/public/`: vanilla-JS web UI (no framework, no bundler).
+
+## Security requirement (non-negotiable)
+
+Only secure, authenticated protocols are allowed. Every connection to the server is HTTPS with mutual TLS: a client certificate issued by the Tab Relay client CA. Browsers and agents reach the server only through an SSH tunnel to its loopback port.
+- There is **no** plain-HTTP mode, bearer token, password, query-string credential, unauthenticated route (not even `/api/health` or the static UI) or "trusted LAN" exception. Don't add any, even for tests or debugging.
+- The server must refuse to start without `TAB_RELAY_TLS_DIR`. The extension must accept only `https://` server URLs.
+- Tests and `scripts/e2e.js` run over real mutual TLS with a throwaway PKI. Keep them that way instead of adding a test-only auth bypass.
 
 `README.md` is the user doc and has the full API table. `SUMMARY.md` is a per-phase changelog. `TASK*.md` / `run*.sh` are the task prompts and runner scripts used to build each phase.
 
@@ -13,15 +20,19 @@ Tab Relay moves Chrome tabs between machines and profiles over a LAN. Three part
 
 ```bash
 cd server && npm install
-npm start                                   # listens on 0.0.0.0:8787; creates server/.env with TAB_RELAY_TOKEN on first run
+npm start                                   # https://127.0.0.1:8643; needs TAB_RELAY_TLS_DIR (in server/.env)
 npm test                                    # node --test test/*.test.js
 node --test test/api.test.js                # one test file
 node --test --test-name-pattern="archive" test/*.test.js   # tests matching a name
 
 ./run-server.sh                             # (re)start the server in tmux session "tab-relay-server"
+
+pki/01-make-root-ca.sh … pki/04-make-client-cert.sh <name>   # PKI → ~/.tab-relay-pki (deploy/ = server's TLS dir)
 ```
 
-End-to-end test (not part of `npm test`; runs two headless Chromium profiles with the real extension against a throwaway server on port 8799):
+The tests need OpenSSL 3 on `PATH`. `test/helpers.js` builds a throwaway PKI with the real `pki/*.sh` scripts, once per test file. Its `startServer()` runs `createApp` behind `createHttpsServer`, exactly as in production, and its fetch presents the "tester" client cert (`creds: null` sends none).
+
+End-to-end test (not part of `npm test`). It runs two headless Chromium profiles with the real extension against a throwaway mTLS server on port 8799. Each profile has its own client cert through Playwright's `clientCertificates`. Playwright doesn't apply those to the extension's service worker, so the script routes the worker's requests through `ctx.route` + `route.fetch`:
 
 ```bash
 npm i --no-save playwright-core && npx playwright-core install chromium
@@ -51,13 +62,21 @@ Command types: `open`, `close`, `capture`. UI actions (`/api/actions/*`, `/api/a
 
 `meta.js` is deliberately SSRF/LAN-safe: it checks every resolved address and redirect hop against private and reserved ranges and connects to the address it checked. Don't weaken this. `TAB_RELAY_META_FETCH=0` turns the fetcher off.
 
-**Auth.** Every `/api/*` route except `/api/health` requires `Authorization: Bearer <token>`. Only the offline-copy GET routes (`/api/offline/:id/view|raw|download|res/:n`) also accept `?token=`, because the browser opens them directly. Tests assert this, so don't add `?token=` to other routes.
+**Auth: mutual TLS only** (`server/src/mtls.js`).
+- `createHttpsServer` uses `requestCert` and `rejectUnauthorized`, so a connection without a valid chain fails the handshake.
+- `createApp` requires `identify` (from `createIdentify`). Its middleware runs before everything else, the static UI and `/api/health` included. It requires that:
+  - the cert's immediate issuer is the client CA, not the root;
+  - the cert has the clientAuth EKU;
+  - its serial isn't in `revoked.txt`, which is re-read every 2 s.
+- `req.identity.name` is the cert's CN. `clients.cert_name` binds an extension client id to the cert that first pushed it (`checkOwner` in `app.js`), on the state, commands, ack and offline-upload routes.
+- The extension must fetch with `credentials: 'include'`, or Chrome won't send the client certificate. CORS reflects only `chrome-extension://` origins.
 
-**Server structure.** `index.js` loads `.env`, generates the token and starts listening. `createApp(db, opts)` in `app.js` holds all routes and the prepared statements. Tests build an app with a temp DB through `openDb` + `createApp` and no network listener, so new server logic should stay reachable through `createApp`.
+**Server structure.** `index.js` loads `.env`, reads `TAB_RELAY_TLS_DIR` (and exits without it), and listens on HTTPS. `createApp` in `app.js` holds all routes and the prepared statements. New server logic should stay reachable through `createApp`, so tests can drive it through `test/helpers.js`.
 
 ## Conventions from previous phases
 
-- If you change the extension, bump `version` in `extension/manifest.json` (currently 0.3.x), and note in `SUMMARY.md` whether users must reload the extension or only refresh the page.
+- Never write PKI material (keys, `.p12`) into the repo. The scripts default to `~/.tab-relay-pki`.
+- If you change the extension, bump `version` in `extension/manifest.json` (currently 0.5.x), and note in `SUMMARY.md` whether users must reload the extension or only refresh the page.
 - After server code changes, restart the running server with `./run-server.sh`. Static UI changes only need a page refresh.
 - Append a short note on each change to `SUMMARY.md`, and update `scripts/e2e.js` when UI behaviour or layout changes (it checks the table layout, e.g. single-line rows and 25/25/50 column widths).
 - The README has an abbreviated Ukrainian section ("Українською"). Keep it in step with user-facing changes.

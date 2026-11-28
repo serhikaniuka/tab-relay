@@ -6,7 +6,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { openDb } = require('../src/db');
-const { createApp } = require('../src/app');
+const { startServer } = require('./helpers');
 const { extractDescription, clampDescription, isPrivateAddress, fetchDescription, MetaFetcher } = require('../src/meta');
 
 // ---------- local test website ----------
@@ -154,17 +154,15 @@ test('MetaFetcher: per-host rate limit, concurrency, bounded queue, stillMissing
 
 // ---------- through the API (page_meta) ----------
 
-const TOKEN = 't';
 async function withApp(metaFetch, fn) {
   const offlineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tab-relay-meta-'));
-  const app = createApp({ db: openDb(':memory:'), token: TOKEN, offlineDir, metaFetch });
-  const server = app.listen(0, '127.0.0.1');
-  await new Promise((r) => server.once('listening', r));
-  const base = `http://127.0.0.1:${server.address().port}`;
+  const srv = await startServer({ db: openDb(':memory:'), offlineDir, metaFetch });
+  const { app } = srv;
+  const server = { close: () => srv.close() };
   const api = async (method, p, body, headers = {}) => {
-    const res = await fetch(base + p, {
+    const res = await srv.fetch(srv.base + p, {
       method,
-      headers: { authorization: `Bearer ${TOKEN}`, ...(typeof body === 'string' ? {} : { 'content-type': 'application/json' }), ...headers },
+      headers: { ...(typeof body === 'string' ? {} : { 'content-type': 'application/json' }), ...headers },
       body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body),
     });
     return { status: res.status, body: await res.json() };

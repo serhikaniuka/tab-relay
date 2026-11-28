@@ -243,3 +243,32 @@ Data locations (all git-ignored):
   - the popover shows the full 198-character description of a truncated cell, the native tooltip is suppressed while it shows and restored after.
   - The full e2e passes.
 - **What you need to do:** only static files changed (`server/public/`), served straight from disk, so there was no server restart. **Just refresh the web UI page (Ctrl+Shift+R if the browser cached the old files).** The extension is unchanged, so there's no need to reload it.
+
+### Phase 8: secure mode (client certificates over an SSH tunnel)
+- **PKI scripts** (`pki/`): `01-make-root-ca.sh`, `02-make-server-cert.sh`, `03-make-client-ca.sh`, `04-make-client-cert.sh <name> [--csr file]`, and `revoke-client-cert.sh`. Keys are EC P-256. Output goes to `~/.tab-relay-pki` (mode 700), and `deploy/` holds what the server needs. The `.p12` uses algorithms macOS Keychain imports (checked with `security import`).
+- **Server:** with `TAB_RELAY_TLS_DIR` it serves HTTPS on `127.0.0.1:8643` and requires a client certificate (mutual TLS); no token is used.
+  - Each request is checked for the issuer (it must be the client CA), the clientAuth usage and revocation. `revoked.txt` is re-read within 2 s.
+  - Extension client ids are bound to the certificate that first pushed them (new column `clients.cert_name`, migrated in place).
+  - New route: `GET /api/whoami`.
+  - Plain HTTP + token mode is unchanged and still the default.
+- **Extension 0.4.1:** the server URL defaults to `https://tab-relay:8643`; the token field is folded under "Plain http server (legacy)" and is optional for `https://` servers. Fetches use `credentials: 'include'`, so Chrome sends the client certificate. When an https server can't be reached, the error names the likely cause (tunnel, root CA, client cert). The options page shows which certificate the server saw. **Reload the extension** in `chrome://extensions`.
+- **Web UI:** in secure mode there is no login form; the header shows the certificate name. A refused certificate is shown with its reason. A page refresh is enough.
+- **Tunnel:** `~/homeserver/mount-earbridge-projects.sh` opens `localhost:8643 → EarBridge 127.0.0.1:8643` after mounting. `… tunnel` opens only the tunnel, and `unmount` closes it.
+- **Tests:** `server/test/mtls.test.js` builds a PKI with the real scripts and checks the accepted cert, an approved CSR, a missing cert, a foreign PKI, a root-signed rogue cert, client-id binding and revocation. All 40 server tests and `scripts/e2e.js` (plain mode) pass.
+
+### Phase 9: mutual TLS only (plain HTTP + token removed)
+- **Requirement:** Tab Relay uses only secure, authenticated protocols. Every connection is HTTPS with a client certificate from the Tab Relay client CA, reached through an SSH tunnel. Nothing is reachable without a certificate, not even the UI or `/api/health`. The requirement is written into README and CLAUDE.md.
+- **Server:** the token mode is gone (`TAB_RELAY_TOKEN`, Bearer header, `?token=` on offline links). Without `TAB_RELAY_TLS_DIR` the server exits with instructions. The defaults are now `127.0.0.1:8643`.
+- **Extension 0.5.0:** no token field. Only `https://` server URLs are accepted (default `https://tab-relay:8643`), and a token stored by an older version is deleted on update. **Reload the extension.**
+- **Web UI:** no login form. A refused certificate shows an "Access denied" panel with the reason.
+- **Tests:** all server tests run over real mutual TLS (`test/helpers.js` builds a throwaway PKI with `pki/*.sh`). `scripts/e2e.js` gives each Chromium profile its own client cert and checks each profile is bound to its cert. 40/40 server tests and the e2e pass.
+- **Deployment note:** the old server on devbox (plain HTTP on `192.168.1.103:8787`) won't start from this version without certificates. Move it to EarBridge with `TAB_RELAY_TLS_DIR` instead.
+
+### 2026-11-28: server moved from devbox to EarBridge
+- The server now runs on EarBridge (Pi 4) as `tab-relay.service`, with its data in the vault. The layout is in `deploy/earbridge/README.md`. Browsers reach it at `https://tab-relay:8643` through the SSH tunnel opened by `mount-earbridge-projects.sh`.
+- The devbox database was copied with SQLite's online backup API (integrity ok). Counts match: 3 clients, 48 tabs, 131 archive items, 292 page descriptions, 30 commands; there were no offline copies. The old clients have no certificate yet: each binds to its client certificate on its first push.
+- The devbox server was not running, and its data in `~/Projects/tab-relay/server/data/` was left untouched as a fallback.
+
+### 2026-11-28: private keys taken off the Mac
+- This Mac's client key now lives only in the login Keychain: `client.key`, `client.p12` and `p12-password.txt` were deleted from `~/.tab-relay-pki`. Chrome may use the key without a prompt ("Always Allow", tied to Chrome's code signature).
+- The root and client CA keys were moved into the EarBridge vault (`/srv/earbridge/keys/tab-relay-ca/`, root, 600, in the restic backup; SHA-256 verified before deleting them from the Mac). The `pki/` scripts now say how to bring a CA key back for a single signing step.

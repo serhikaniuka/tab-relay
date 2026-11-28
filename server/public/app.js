@@ -5,7 +5,9 @@ const $ = (sel) => document.querySelector(sel);
 const REFRESH_MS = 4000;
 
 const state = {
-  token: new URLSearchParams(location.hash.slice(1)).get('token') || localStorage.getItem('tabRelayToken') || '',
+  // This browser's client certificate name (from /api/whoami). The TLS client certificate is the only
+  // credential: there is no token or login form.
+  certName: null,
   tree: null,
   archive: [],
   offline: { items: [], totalSize: 0 },
@@ -69,49 +71,38 @@ function flash(text, isError = false) {
   $('#msg').append(d);
   setTimeout(() => d.remove(), isError ? 8000 : 4000);
 }
-const offlineUrl = (id, kind = 'view') => `/api/offline/${id}/${kind}?token=${encodeURIComponent(state.token)}`;
+const offlineUrl = (id, kind = 'view') => `/api/offline/${id}/${kind}`;
 
 async function api(method, path, body) {
   const res = await fetch(path, {
     method,
-    headers: { authorization: `Bearer ${state.token}`, ...(body ? { 'content-type': 'application/json' } : {}) },
+    headers: body ? { 'content-type': 'application/json' } : {},
     body: body ? JSON.stringify(body) : undefined,
   });
-  if (res.status === 401) { showLogin('Invalid token.'); throw new Error('unauthorized'); }
+  if (res.status === 403 && !res.headers.get('content-type')?.includes('json')) {
+    showDenied(`This browser's certificate was refused: ${(await res.text()).trim()}`);
+    throw new Error('unauthorized');
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
   return data;
 }
 
-// ---------- login ----------
-function showLogin(err = '') {
-  $('#login').hidden = false;
+// ---------- access denied ----------
+// A browser without a valid certificate can't even load this page; this covers a certificate the server
+// refuses at the HTTP level (revoked, wrong issuer).
+let denied = false;
+function showDenied(err) {
+  denied = true;
+  $('#denied').hidden = false;
   $('#app').hidden = true;
-  $('#login-error').textContent = err;
+  $('#denied-error').textContent = err;
 }
-$('#login-form').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  state.token = $('#token-input').value.trim();
-  try {
-    await api('GET', '/api/tree');
-    localStorage.setItem('tabRelayToken', state.token);
-    $('#login').hidden = true;
-    $('#app').hidden = false;
-    refresh();
-  } catch (err) {
-    if (err.message !== 'unauthorized') showLogin(err.message);
-  }
-});
-$('#logout').addEventListener('click', () => {
-  localStorage.removeItem('tabRelayToken');
-  state.token = '';
-  showLogin();
-});
 
 // ---------- data ----------
 let refreshing = false;
 async function refresh() {
-  if (refreshing || !state.token || state.dragging) return;
+  if (refreshing || denied || state.dragging) return;
   refreshing = true;
   try {
     const [tree, archive, offline, snaps, cmds] = await Promise.all([
@@ -120,11 +111,10 @@ async function refresh() {
     ]);
     if (state.dragging) return;   // don't rebuild the DOM under an active drag
     Object.assign(state, { tree, archive: archive.items, offline, snapshots: snaps.snapshots, commands: cmds.commands });
-    $('#login').hidden = true;
     $('#app').hidden = false;
     pruneSelection();
     render();
-    $('#status').textContent = `updated ${new Date().toLocaleTimeString()}`;
+    $('#status').textContent = `${state.certName ? `certificate: ${state.certName} · ` : ''}updated ${new Date().toLocaleTimeString()}`;
   } catch (err) {
     if (err.message !== 'unauthorized') $('#status').textContent = `error: ${err.message}`;
   } finally {
@@ -623,7 +613,7 @@ function renderTree() {
   const live = liveModel();
   const archive = archiveModel();
   const empty = live.length ? null : el('div', { class: 'empty muted' },
-    'No clients yet. Install the extension in Chrome, set the server URL and token in its options, and it will appear here.');
+    'No clients yet. Install the extension in Chrome (with this machine\'s client certificate imported), set its machine name, and it will appear here.');
   if (state.view === 'tree') {
     root.append(empty || '', ...live.map(treeNode), treeNode(archive));
   } else if (state.flat) {
@@ -674,7 +664,7 @@ function liveModel() {
         key: `p:${c.id}`, cls: 'profile', set: 'live', keys: pKeys, drag: true, dropClient: c.id,
         content: [
           el('span', { class: `dot${c.online ? ' on' : ''}`, title: c.online ? 'online' : 'offline' }),
-          el('span', { class: 'label', title: `client id ${c.id}\nDrop tabs here to move them to this profile (hold Ctrl to copy)` }, profileName(c)),
+          el('span', { class: 'label', title: `client id ${c.id}${c.certName ? `\ncertificate: ${c.certName}` : ''}\nDrop tabs here to move them to this profile (hold Ctrl to copy)` }, profileName(c)),
           el('span', { class: 'badge' }, `${c.windows.length} win · ${tabCount} tabs`),
           el('span', { class: 'muted small' }, c.online ? 'online' : `offline · seen ${ago(now - c.lastSeen)}`),
           c.online ? null : el('button', {
@@ -1034,12 +1024,14 @@ document.addEventListener('dragstart', hidePop);
 new ResizeObserver(() => document.documentElement.style.setProperty('--toolbar-h', `${$('#toolbar').offsetHeight}px`)).observe($('#toolbar'));
 
 // ---------- boot ----------
-if (state.token) {
-  localStorage.setItem('tabRelayToken', state.token);
-  if (location.hash) history.replaceState(null, '', location.pathname);
+(async () => {
+  localStorage.removeItem('tabRelayToken');   // left over from the old token mode
+  try {
+    state.certName = (await api('GET', '/api/whoami')).name;
+  } catch (err) {
+    if (err.message !== 'unauthorized') $('#status').textContent = `error: ${err.message}`;
+  }
   refresh();
-} else {
-  showLogin();
-}
+})();
 setInterval(() => { if (!document.hidden) refresh(); }, REFRESH_MS);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });

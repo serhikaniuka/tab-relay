@@ -107,6 +107,9 @@ function migrate(db) {
   const cols = db.prepare('PRAGMA table_info(commands)').all().map((c) => c.name);
   // dep_mode: 'success' = run only if the dependency succeeded; 'finish' = run once it finished at all.
   if (!cols.includes('dep_mode')) db.exec("ALTER TABLE commands ADD COLUMN dep_mode TEXT NOT NULL DEFAULT 'success'");
+  // cert_name: in mTLS mode, the client certificate (CN) that owns this extension client id.
+  const clientCols = db.prepare('PRAGMA table_info(clients)').all().map((c) => c.name);
+  if (!clientCols.includes('cert_name')) db.exec('ALTER TABLE clients ADD COLUMN cert_name TEXT');
 }
 
 function openDb(file) {

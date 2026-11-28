@@ -5,3 +5,4 @@ server/data/
 *.db-*
 claude*.log
 server/server.log
+server/tls/

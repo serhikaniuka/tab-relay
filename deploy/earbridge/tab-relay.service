@@ -1,0 +1,39 @@
+[Unit]
+Description=Tab Relay server (HTTPS + client certificates on 127.0.0.1:8643; data in the vault)
+After=network-online.target
+Wants=network-online.target
+# Data and TLS keys live in the encrypted vault: runs only while it is unlocked.
+# Started by /etc/earbridge/vault.d/unlock.d/50-tab-relay, stopped by lock.d/50-tab-relay.
+ConditionPathIsMountPoint=/srv/earbridge
+
+[Service]
+User=tabrelay
+Group=tabrelay
+WorkingDirectory=/opt/tab-relay/server
+Environment=TAB_RELAY_TLS_DIR=/srv/earbridge/tab-relay/tls
+Environment=TAB_RELAY_DB=/srv/earbridge/tab-relay/data/tab-relay.db
+Environment=TAB_RELAY_OFFLINE_DIR=/srv/earbridge/tab-relay/data/offline
+Environment=TAB_RELAY_ENV=/srv/earbridge/tab-relay/server.env
+Environment=HOST=127.0.0.1
+Environment=PORT=8643
+ExecStart=/opt/node/bin/node src/index.js
+Restart=on-failure
+RestartSec=5
+# Hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/srv/earbridge/tab-relay
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

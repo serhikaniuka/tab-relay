@@ -19,11 +19,9 @@ button:hover:not(:disabled) { border-color: var(--accent); }
 button:disabled { opacity: .5; cursor: default; }
 button.danger { color: var(--danger); }
 button.link { border: none; background: none; color: var(--accent); padding: 2px 4px; }
-#logout { margin-left: auto; }
 select, input[type=search], input[type=password], input[type=text] { font: inherit; padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--text); }
 
-#login { max-width: 420px; margin: 60px auto; background: var(--panel); padding: 20px; border: 1px solid var(--line); border-radius: 10px; }
-#login input { width: 100%; margin-bottom: 10px; }
+#denied { max-width: 420px; margin: 60px auto; background: var(--panel); padding: 20px; border: 1px solid var(--line); border-radius: 10px; }
 
 #toolbar { position: sticky; top: 0; z-index: 2; padding: 8px 24px; background: var(--panel); border-bottom: 1px solid var(--line); }
 #toolbar .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; padding: 5px 0; }

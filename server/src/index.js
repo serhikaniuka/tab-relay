@@ -1,9 +1,9 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const crypto = require('crypto');
 const { openDb } = require('./db');
 const { createApp } = require('./app');
+const { readTlsDir, createIdentify, createHttpsServer } = require('./mtls');
 
 const ROOT = path.join(__dirname, '..');
 const ENV_FILE = process.env.TAB_RELAY_ENV || path.join(ROOT, '.env');
@@ -19,16 +19,20 @@ function loadEnv(file) {
 }
 
 const fileEnv = loadEnv(ENV_FILE);
-let token = process.env.TAB_RELAY_TOKEN || fileEnv.TAB_RELAY_TOKEN;
-if (!token) {
-  token = crypto.randomBytes(24).toString('base64url');
-  const prefix = fs.existsSync(ENV_FILE) ? fs.readFileSync(ENV_FILE, 'utf8').replace(/\n?$/, '\n') : '';
-  fs.writeFileSync(ENV_FILE, `${prefix}TAB_RELAY_TOKEN=${token}\n`, { mode: 0o600 });
-  console.log(`Generated a new auth token and saved it to ${ENV_FILE}`);
-}
+const conf = (k) => process.env[k] || fileEnv[k];
 
-const host = process.env.HOST || fileEnv.HOST || '0.0.0.0';
-const port = Number(process.env.PORT || fileEnv.PORT || 8787);
+// Only HTTPS with client certificates (mutual TLS) is supported: there is no plain-HTTP or token mode.
+const tlsDir = conf('TAB_RELAY_TLS_DIR');
+if (!tlsDir) {
+  console.error('TAB_RELAY_TLS_DIR is not set. Tab Relay only runs with mutual TLS: create the certificates with');
+  console.error('pki/01…04-*.sh, copy ~/.tab-relay-pki/deploy/ to the server and set TAB_RELAY_TLS_DIR in server/.env.');
+  process.exit(1);
+}
+const tls = readTlsDir(path.resolve(ROOT, tlsDir));
+
+// Loopback by default: browsers come in through an SSH tunnel (see README).
+const host = conf('HOST') || '127.0.0.1';
+const port = Number(conf('PORT') || 8643);
 const dbFile = process.env.TAB_RELAY_DB || fileEnv.TAB_RELAY_DB || path.join(ROOT, 'data', 'tab-relay.db');
 fs.mkdirSync(path.dirname(dbFile), { recursive: true });
 
@@ -38,13 +42,14 @@ const maxOfflineMb = Number(process.env.MAX_OFFLINE_MB || fileEnv.MAX_OFFLINE_MB
 const db = openDb(dbFile);
 // Server-side page description fetch (fallback for tabs the extension couldn't read). Public hosts only.
 const metaFetch = (process.env.TAB_RELAY_META_FETCH || fileEnv.TAB_RELAY_META_FETCH) === '0' ? false : {};
-const app = createApp({ db, token, offlineDir, maxOfflineBytes: maxOfflineMb * 1024 * 1024, metaFetch });
+const app = createApp({ db, identify: createIdentify(tls), offlineDir, maxOfflineBytes: maxOfflineMb * 1024 * 1024, metaFetch });
 
-const server = app.listen(port, host, () => {
-  console.log(`Tab Relay server listening on http://${host}:${port}`);
+const server = createHttpsServer(app, tls);
+server.listen(port, host, () => {
+  console.log(`Tab Relay server listening on https://${host}:${port}`);
   console.log(`Database: ${dbFile}`);
   console.log(`Offline copies: ${offlineDir} (max ${maxOfflineMb} MB each)`);
-  console.log(`Auth token is stored in ${ENV_FILE} (TAB_RELAY_TOKEN)`);
+  console.log(`Mutual TLS: certificates from ${path.resolve(ROOT, tlsDir)}; only client certs issued by the client CA are accepted`);
 });
 
 // Longer than browsers' idle-socket reuse window, so a reused keep-alive socket isn't closed mid-upload.

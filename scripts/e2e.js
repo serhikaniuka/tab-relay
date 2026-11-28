@@ -1,5 +1,7 @@
 // End-to-end check: two real Chromium profiles with the unpacked extension (two clients),
-// a throwaway Tab Relay server and a tiny test website.
+// a throwaway Tab Relay server and a tiny test website. Everything talks to the server over HTTPS with
+// client certificates, as in production: a throwaway PKI is built with pki/*.sh (needs OpenSSL 3), each
+// browser profile gets its own client cert (Playwright's clientCertificates), and the test driver a third.
 // Needs playwright-core and a Chromium build; not part of `npm test`:
 //   npm i --no-save playwright-core && npx playwright-core install chromium
 //   CHROME=/path/to/chromium node scripts/e2e.js
@@ -12,13 +14,27 @@ const path = require('path');
 
 const REPO = path.resolve(__dirname, '..');
 const WORK = fs.mkdtempSync(path.join(os.tmpdir(), 'tab-relay-e2e-'));
-const PORT = 8799, SITE_PORT = 8798, TOKEN = 'e2e-token';
-const BASE = `http://127.0.0.1:${PORT}`, SITE = `http://127.0.0.1:${SITE_PORT}`;
+const PORT = 8799, SITE_PORT = 8798;
+// The server cert covers 127.0.0.1. SITE is just the plain test website the browsers visit.
+const BASE = `https://127.0.0.1:${PORT}`, SITE = `http://127.0.0.1:${SITE_PORT}`;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const api = async (m, p, b) => (await fetch(BASE + p, { method: m, headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' }, body: b && JSON.stringify(b) })).json();
+
+const { pkiRun, tlsFetch } = require(path.join(REPO, 'server', 'test', 'helpers'));
+const PKI = path.join(WORK, 'pki');
+for (const s of ['01-make-root-ca.sh', '02-make-server-cert.sh', '03-make-client-ca.sh']) pkiRun(PKI, s);
+for (const n of ['e2e-alpha', 'e2e-beta', 'e2e-driver']) pkiRun(PKI, '04-make-client-cert.sh', n);
+const certFiles = (n) => ({ certPath: path.join(PKI, 'clients', n, 'client-chain.pem'), keyPath: path.join(PKI, 'clients', n, 'client.key') });
+const DRIVER = { key: fs.readFileSync(certFiles('e2e-driver').keyPath), cert: fs.readFileSync(certFiles('e2e-driver').certPath) };
+const CA = fs.readFileSync(path.join(PKI, 'root', 'ca.crt'));
+const fetch = (url, opts = {}) => tlsFetch(url, { ca: CA, creds: DRIVER, ...opts });
+const api = async (m, p, b) => (await fetch(BASE + p, { method: m, headers: { 'content-type': 'application/json' }, body: b && JSON.stringify(b) })).json();
 async function until(fn, what, ms = 25000) {
   const t = Date.now();
   while (Date.now() - t < ms) { const v = await fn(); if (v) return v; await sleep(300); }
+  for (const ctx of BROWSERS) {
+    const st = await ctx.serviceWorkers()[0]?.evaluate(() => chrome.storage.local.get('status')).catch((e) => e.message);
+    console.error('extension status:', JSON.stringify(st));
+  }
   const cmds = await api('GET', '/api/commands?limit=5').catch(() => ({}));
   console.error('recent commands:', JSON.stringify(cmds.commands?.map((c) => [c.type, c.status, c.result])));
   throw new Error('timeout: ' + what);
@@ -63,23 +79,41 @@ const site = http.createServer((req, res) => {
   res.end(`<!doctype html><title>Page ${name}</title>${meta}<style>h1{color:rgb(200,0,0)}</style><h1 id="h">Hello offline ${name}</h1><p>${'lorem ipsum '.repeat(200)}</p>`);
 });
 
+const BROWSERS = [];
 async function browser(name) {
   const ctx = await chromium.launchPersistentContext(path.join(WORK, `profile-${name}`), {
     executablePath: process.env.CHROME || undefined,
     headless: false,
     viewport: { width: 1400, height: 900 },
     args: ['--headless=new', `--disable-extensions-except=${REPO}/extension`, `--load-extension=${REPO}/extension`],
+    // This profile's client certificate for the server, standing in for the OS certificate store.
+    // Playwright presents it itself, so it also checks the server cert itself; it doesn't know our
+    // throwaway root, hence ignoreHTTPSErrors. The driver (tlsFetch) does verify the server cert.
+    clientCertificates: [{ origin: BASE, ...certFiles(`e2e-${name}`) }],
+    ignoreHTTPSErrors: true,
+  });
+  // Playwright applies clientCertificates to pages, but not to the extension's service worker. Route the
+  // worker's requests through Playwright so they carry the profile's certificate too.
+  await ctx.route(`${BASE}/**`, async (route) => {
+    if (!route.request().serviceWorker()) return route.continue();
+    try {
+      await route.fulfill({ response: await route.fetch({ timeout: 120000 }) });
+    } catch (e) {
+      console.error(`[${name}] routed request failed: ${route.request().url()}: ${e.message.split('\n')[0]}`);
+      await route.abort().catch(() => {});
+    }
   });
   const sw = ctx.serviceWorkers()[0] || await ctx.waitForEvent('serviceworker');
   await sw.evaluate((c) => chrome.storage.local.set({ config: c }),
-    { serverUrl: BASE, token: TOKEN, machine: name, profileLabel: `${name}-prof` });
+    { serverUrl: BASE, machine: name, profileLabel: `${name}-prof` });
+  BROWSERS.push(ctx);
   return ctx;
 }
 
 (async () => {
   await new Promise((r) => site.listen(SITE_PORT, '127.0.0.1', r));
   const srv = spawn('node', [REPO + '/server/src/index.js'], {
-    env: { ...process.env, PORT, HOST: '127.0.0.1', TAB_RELAY_TOKEN: TOKEN, TAB_RELAY_DB: path.join(WORK, 'db.sqlite'),
+    env: { ...process.env, PORT, HOST: '127.0.0.1', TAB_RELAY_TLS_DIR: path.join(PKI, 'deploy'), TAB_RELAY_DB: path.join(WORK, 'db.sqlite'),
       TAB_RELAY_ENV: path.join(WORK, '.env'), TAB_RELAY_OFFLINE_DIR: path.join(WORK, 'offline') },
     stdio: 'inherit',
   });
@@ -96,7 +130,8 @@ async function browser(name) {
     await sleep(4000);   // let first-run pushes/polls settle, then check no duplicate client appeared
     const all = await tree();
     if (all.length !== 2) throw new Error(`expected exactly 2 clients (one per profile), got ${all.length}: ${all.map((c) => c.machine + ':' + c.id)}`);
-    step('two clients pushed their tabs, exactly one client id per profile');
+    if (alpha.certName !== 'e2e-alpha' || beta.certName !== 'e2e-beta') throw new Error(`clients not bound to their certificates: ${alpha.certName}, ${beta.certName}`);
+    step('two clients pushed their tabs over mutual TLS, exactly one client id per profile, each bound to its own certificate');
 
     // Descriptions read from the live pages by the extension (chrome.scripting).
     const descOf = async (p) => (await tab(p))?.description;
@@ -108,7 +143,7 @@ async function browser(name) {
     // 1. Save offline
     await api('POST', '/api/actions/offline', { tabs: [{ clientId: alpha.id, tabId: (await tab('one')).id }] });
     const copy = await until(async () => (await api('GET', '/api/offline')).items.find((o) => o.url === `${SITE}/one`), 'offline copy uploaded');
-    const viewRes = await fetch(`${BASE}/api/offline/${copy.id}/raw?token=${TOKEN}`);
+    const viewRes = await fetch(`${BASE}/api/offline/${copy.id}/raw`);
     const body = await viewRes.text();
     if (!/multipart\/related/.test(viewRes.headers.get('content-type')) || !body.includes('Hello offline one')) throw new Error('bad MHTML');
     step(`offline copy saved: "${copy.title}", ${copy.size} bytes, served as ${viewRes.headers.get('content-type')}`);
@@ -121,7 +156,7 @@ async function browser(name) {
 
     // 3. Web UI: drag a tab from alpha onto beta's profile node => move
     const ui = await B.newPage();
-    await ui.goto(`${BASE}/#token=${TOKEN}`);
+    await ui.goto(`${BASE}/`);
     await ui.waitForSelector('table.tt:not(.archive) tr.leaf');
     // The table shows URL, title and description columns.
     const row1 = ui.locator('table.tt:not(.archive) tr.leaf', { hasText: 'Page one' }).first();
@@ -217,10 +252,13 @@ async function browser(name) {
     step(`UI: archive section rendered, ${badges} offline badges`);
 
     // 5. Site goes away; saved copies still render in the browser
-    await new Promise((r) => site.close(r));
-    site.closeAllConnections?.();
+    // Drop open connections first: the browsers' keep-alive sockets (held by Playwright's proxy) would
+    // otherwise keep close() waiting.
+    const closed = new Promise((r) => site.close(r));
+    site.closeAllConnections();
+    await closed;
     const view = await B.newPage();
-    await view.goto(`${BASE}/api/offline/${arch.offline.id}/view?token=${TOKEN}`);
+    await view.goto(`${BASE}/api/offline/${arch.offline.id}/view`);
     const h1 = await view.locator('h1').textContent();
     const color = await view.locator('h1').evaluate((e) => getComputedStyle(e).color);
     if (h1 !== 'Hello offline two') throw new Error('offline view did not render: ' + h1);
@@ -337,7 +375,7 @@ async function browser(name) {
       const rv = await B.newPage();
       const failed = [];
       rv.on('requestfailed', (r) => failed.push(r.url()));
-      await rv.goto(`${BASE}/api/offline/${rc.id}/view?token=${TOKEN}`, { waitUntil: 'load' });
+      await rv.goto(`${BASE}/api/offline/${rc.id}/view`, { waitUntil: 'load' });
       const imgs = await rv.evaluate(() => [...document.images].filter((i) => i.complete && i.naturalWidth > 0).length);
       const local = failed.filter((u) => u.startsWith(BASE));
       await rv.screenshot({ path: path.join(WORK, 'real-offline-view.png') });
@@ -347,7 +385,7 @@ async function browser(name) {
 
     console.log('E2E OK, screenshots in', WORK);
   } finally {
-    await A.close(); await B.close(); srv.kill(); site.close();
+    await A.close().catch(() => {}); await B.close().catch(() => {}); srv.kill(); site.close();
     for (const p of ['alpha', 'beta']) fs.rmSync(path.join(WORK, `profile-${p}`), { recursive: true, force: true });
   }
 })().catch((e) => { console.error('E2E FAIL', e); process.exit(1); });

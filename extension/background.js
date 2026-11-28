@@ -13,14 +13,15 @@ const DEBOUNCE_MS = 1000;
 const FETCH_TIMEOUT_MS = 8000;
 const UPLOAD_TIMEOUT_MS = 300000;
 const ALARM = 'tab-relay-tick';
+// Secure mode: the server behind the SSH tunnel ("127.0.0.1 tab-relay" in /etc/hosts).
+const DEFAULT_SERVER_URL = 'https://tab-relay:8643';
 
 // ---------- config / identity ----------
 
 async function getConfig() {
   const { config = {} } = await chrome.storage.local.get('config');
   return {
-    serverUrl: (config.serverUrl || '').replace(/\/+$/, ''),
-    token: config.token || '',
+    serverUrl: (config.serverUrl || DEFAULT_SERVER_URL).replace(/\/+$/, ''),
     machine: config.machine || '',
     profileLabel: config.profileLabel || '',
   };
@@ -61,18 +62,35 @@ async function setStatus(patch) {
 }
 
 // ---------- HTTP ----------
+// Only https with mutual TLS: Chrome presents this machine's Tab Relay client certificate (from the OS
+// certificate store) during the TLS handshake. There is no token. credentials: 'include' is what lets
+// Chrome send a client certificate on a cross-origin fetch.
+
+// fetch() only says "Failed to fetch"; for an https server that is nearly always one of these.
+function networkError(cfg, e) {
+  if (e.name === 'AbortError') return new Error('timed out');
+  if (!(e instanceof TypeError)) return e;
+  return new Error(`cannot reach ${cfg.serverUrl}: is the SSH tunnel up, is the Tab Relay root CA trusted, `
+    + 'and is this machine\'s client certificate installed? Open the web UI once to pick the certificate.');
+}
 
 async function request(cfg, method, path, body) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
   try {
-    const res = await fetch(cfg.serverUrl + path, {
-      method,
-      headers: { authorization: `Bearer ${cfg.token}`, ...(body ? { 'content-type': 'application/json' } : {}) },
-      body: body ? JSON.stringify(body) : undefined,
-      signal: ctrl.signal,
-    });
-    const data = await res.json().catch(() => ({}));
+    let res;
+    try {
+      res = await fetch(cfg.serverUrl + path, {
+        method,
+        credentials: 'include',
+        headers: body ? { 'content-type': 'application/json' } : {},
+        body: body ? JSON.stringify(body) : undefined,
+        signal: ctrl.signal,
+      });
+    } catch (e) { throw networkError(cfg, e); }
+    const text = await res.text();
+    let data = {};
+    try { data = JSON.parse(text); } catch (e) { if (!res.ok && text) data = { error: text.trim().slice(0, 300) }; }
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
     return data;
   } finally {
@@ -80,7 +98,8 @@ async function request(cfg, method, path, body) {
   }
 }
 
-const configured = (cfg) => !!(cfg.serverUrl && cfg.token);
+// Plain http is refused outright: the server only speaks https with client certificates.
+const configured = (cfg) => cfg.serverUrl.startsWith('https://');
 
 // ---------- state push ----------
 
@@ -337,15 +356,15 @@ async function uploadCapture(cfg, clientId, cmdId, tab, body) {
     const q = new URLSearchParams({ tabId: tab.id, commandId: cmdId });
     const res = await fetch(`${cfg.serverUrl}/api/clients/${encodeURIComponent(clientId)}/offline?${q}`, {
       method: 'POST',
+      credentials: 'include',
       headers: {
-        authorization: `Bearer ${cfg.token}`,
         'content-type': 'multipart/related',
         'x-tab-url': encodeURIComponent((tab.url || '').slice(0, 4000)),
         'x-tab-title': encodeURIComponent((tab.title || '').slice(0, 500)),
       },
       body,
       signal: ctrl.signal,
-    });
+    }).catch((e) => { throw networkError(cfg, e); });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
     return data;
@@ -467,6 +486,9 @@ async function setup() {
 }
 
 chrome.runtime.onInstalled.addListener(async (details) => {
+  // Older versions stored a bearer token; it is no longer used anywhere.
+  const { config } = await chrome.storage.local.get('config');
+  if (config && 'token' in config) { delete config.token; await chrome.storage.local.set({ config }); }
   await setup();
   const cfg = await getConfig();
   if (details.reason === 'install' && !configured(cfg)) chrome.runtime.openOptionsPage();
@@ -493,18 +515,28 @@ chrome.storage.onChanged.addListener((changes, area) => {
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === 'sync-now') {
-    pushState().then(sendResponse);
+    (async () => {
+      const r = await pushState();
+      if (r.ok) {
+        // Which credential the server saw: shown on the options page.
+        const who = await request(await getConfig(), 'GET', '/api/whoami').catch(() => null);
+        await setStatus({ auth: who?.auth || '', certName: who?.name || '' });
+        Object.assign(r, { auth: who?.auth, certName: who?.name });
+      }
+      return r;
+    })().then(sendResponse);
     pollCommands();
     return true;
   }
   return false;
 });
 
-// Toolbar button opens the web UI (token passed in the URL fragment, never sent to the server as a URL).
+// Toolbar button opens the web UI; the browser's client certificate is the only credential.
+const uiUrl = (cfg) => `${cfg.serverUrl}/`;
 chrome.action.onClicked.addListener(async () => {
   const cfg = await getConfig();
   if (!configured(cfg)) return chrome.runtime.openOptionsPage();
-  chrome.tabs.create({ url: `${cfg.serverUrl}/#token=${encodeURIComponent(cfg.token)}` });
+  chrome.tabs.create({ url: uiUrl(cfg) });
 });
 
 ensureLoop();

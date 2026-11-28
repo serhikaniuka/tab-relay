@@ -22,10 +22,9 @@
 <h1>Tab Relay</h1>
 <form id="form">
   <label for="serverUrl">Server URL</label>
-  <input id="serverUrl" type="url" placeholder="http://192.168.1.103:8787" required>
-
-  <label for="token">Token</label>
-  <input id="token" type="password" placeholder="TAB_RELAY_TOKEN from server/.env" required autocomplete="off">
+  <input id="serverUrl" type="url" placeholder="https://tab-relay:8643" required>
+  <div class="hint">The server identifies this browser by its Tab Relay client certificate (installed in the
+    system certificate store). Only https is supported.</div>
 
   <label for="machine">Machine name</label>
   <input id="machine" type="text" placeholder="MacBook, devbox, …" required>
@@ -34,6 +33,7 @@
   <input id="profileLabel" type="text" placeholder="Work, Personal, …">
   <div class="hint">Shown next to the Google account. Chrome does not expose the profile name to extensions.</div>
 
+
   <button type="submit">Save &amp; sync</button>
   <button type="button" id="openUi" class="secondary">Open web UI</button>
 </form>
@@ -41,6 +41,7 @@
 
 <table>
   <tr><td>Google account</td><td id="account">…</td></tr>
+  <tr><td>Certificate</td><td id="certName">—</td></tr>
   <tr><td>Client id</td><td><code id="clientId">…</code></td></tr>
   <tr><td>Last sync</td><td id="lastPush">never</td></tr>
   <tr><td>Last error</td><td id="lastError">—</td></tr>

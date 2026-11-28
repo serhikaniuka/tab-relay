@@ -10,16 +10,12 @@
 <header>
   <h1>Tab Relay</h1>
   <div id="status" class="muted"></div>
-  <button id="logout" class="link" title="Forget the token stored in this browser">Change token</button>
 </header>
 
-<section id="login" hidden>
-  <form id="login-form">
-    <p>Enter the server token (from <code>server/.env</code>, <code>TAB_RELAY_TOKEN</code>).</p>
-    <input id="token-input" type="password" placeholder="token" autocomplete="off" required>
-    <button type="submit">Connect</button>
-    <p id="login-error" class="error"></p>
-  </form>
+<section id="denied" hidden>
+  <p><b>Access denied.</b></p>
+  <p id="denied-error" class="error"></p>
+  <p>Tab Relay accepts only browsers with a valid client certificate issued by its client CA.</p>
 </section>
 
 <main id="app" hidden>

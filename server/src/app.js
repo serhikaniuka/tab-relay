@@ -15,12 +15,6 @@ function str(v, max = 4096) {
   return typeof v === 'string' ? v.slice(0, max) : '';
 }
 
-function safeEqual(a, b) {
-  const ba = Buffer.from(String(a));
-  const bb = Buffer.from(String(b));
-  return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
-}
-
 function httpError(status, message) {
   const e = new Error(message);
   e.status = status;
@@ -36,32 +30,46 @@ function idList(v) {
   return (Array.isArray(v) ? v : []).map(Number).filter((n) => Number.isInteger(n) && n > 0);
 }
 
-// Offline view/download links are opened by the browser directly, so they may carry ?token=.
-const QUERY_TOKEN_ROUTE = /^\/offline\/\d+\/(view|raw|download|res\/\d+)$/;
-
 // Saved pages are untrusted: render them sandboxed with scripts and plugins disabled.
 const OFFLINE_CSP = "sandbox allow-popups allow-popups-to-escape-sandbox allow-top-navigation-by-user-activation; "
   + "script-src 'none'; object-src 'none'";
 
+// Auth is mutual TLS only: the app must be served by createHttpsServer (src/mtls.js), and
+// `identify(req)` (createIdentify there) names the client certificate of every request. There is no
+// token or plain-HTTP mode.
 function createApp({
-  db, token, now = () => Date.now(),
+  db, identify, now = () => Date.now(),
   offlineDir = path.join(__dirname, '..', 'data', 'offline'),
   maxOfflineBytes = 200 * 1024 * 1024,
   // Server-side description fetch fallback: false to disable, or MetaFetcher options
   // ({allowPrivate, delayMs, perHostIntervalMs, timeoutMs, concurrency}).
   metaFetch = {},
 }) {
-  if (!token) throw new Error('token is required');
+  if (typeof identify !== 'function') throw new Error('identify (client certificate check) is required');
   fs.mkdirSync(offlineDir, { recursive: true });
   const app = express();
   app.disable('x-powered-by');
+  // TLS already refused connections without a cert; this also catches revoked certs and certs not
+  // issued by the client CA, for every route (UI included), before any body is parsed.
+  app.use((req, res, next) => {
+    const who = identify(req);
+    if (who.error) return res.status(403).type('text/plain').send(`Forbidden: ${who.error}\n`);
+    req.identity = who;
+    next();
+  });
   if (process.env.DEBUG_HTTP) app.use((req, res, next) => { res.on('finish', () => console.error('HTTP', req.method, req.url.slice(0, 120), res.statusCode, req.get('content-length'), req.get('origin'))); next(); });
   app.use(express.json({ limit: '20mb' }));
 
   // CORS: the extension fetches from its own origin; the web UI is same-origin.
   app.use('/api', (req, res, next) => {
-    res.set('Access-Control-Allow-Origin', '*');
-    res.set('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Tab-Url, X-Tab-Title');
+    const origin = req.get('origin') || '';
+    if (origin.startsWith('chrome-extension://')) {
+      // The extension sends its client certificate only with credentials: 'include'.
+      res.set('Access-Control-Allow-Origin', origin);
+      res.set('Access-Control-Allow-Credentials', 'true');
+      res.set('Vary', 'Origin');
+    }
+    res.set('Access-Control-Allow-Headers', 'Content-Type, X-Tab-Url, X-Tab-Title');
     res.set('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
     if (req.method === 'OPTIONS') return res.sendStatus(204);
     next();
@@ -69,13 +77,8 @@ function createApp({
 
   app.get('/api/health', (req, res) => res.json({ ok: true, time: now() }));
 
-  app.use('/api', (req, res, next) => {
-    const h = req.get('authorization') || '';
-    let given = h.startsWith('Bearer ') ? h.slice(7) : (req.get('x-token') || '');
-    if (!given && req.method === 'GET' && QUERY_TOKEN_ROUTE.test(req.path)) given = str(req.query.token, 200);
-    if (!given || !safeEqual(given, token)) return res.status(401).json({ error: 'unauthorized' });
-    next();
-  });
+
+  app.get('/api/whoami', (req, res) => res.json({ auth: 'mtls', name: req.identity.name }));
 
   // ---------- prepared statements ----------
   const st = {
@@ -86,6 +89,7 @@ function createApp({
       ON CONFLICT(id) DO UPDATE SET machine=@machine, profile_email=@profile_email,
         profile_label=@profile_label, user_agent=@user_agent, last_seen=@now`),
     touchClient: db.prepare('UPDATE clients SET last_seen = ? WHERE id = ?'),
+    bindClient: db.prepare('UPDATE clients SET cert_name = ? WHERE id = ? AND cert_name IS NULL'),
     delWindows: db.prepare('DELETE FROM windows WHERE client_id = ?'),
     delTabs: db.prepare('DELETE FROM tabs WHERE client_id = ?'),
     insWindow: db.prepare(`INSERT OR REPLACE INTO windows (client_id, window_id, focused, incognito, type)
@@ -179,7 +183,15 @@ function createApp({
     profile: { email: c.profile_email, label: c.profile_label, signedIn: !!c.profile_email },
     lastSeen: c.last_seen,
     online: now() - c.last_seen < ONLINE_MS,
+    certName: c.cert_name || null,
   });
+
+  // An extension client id belongs to the certificate that first pushed it. Another certificate
+  // can't push state for it, take its commands, ack them or upload captures in its name.
+  function checkOwner(req, client) {
+    if (!client || !client.cert_name || client.cert_name === req.identity.name) return;
+    throw httpError(403, `client ${client.id} belongs to certificate "${client.cert_name}"`);
+  }
 
   const tabView = (t) => ({
     id: t.tab_id,
@@ -345,6 +357,7 @@ function createApp({
   app.post('/api/clients/:id/state', (req, res) => {
     const id = str(req.params.id, 128);
     if (!id) throw httpError(400, 'client id required');
+    checkOwner(req, st.getClient.get(id));
     const b = req.body || {};
     const t = now();
     const profile = b.profile || {};
@@ -360,6 +373,7 @@ function createApp({
         user_agent: str(b.userAgent, 500),
         now: t,
       });
+      st.bindClient.run(req.identity.name, id);
       st.delWindows.run(id);
       st.delTabs.run(id);
       for (const w of windows) {
@@ -398,6 +412,7 @@ function createApp({
   app.get('/api/clients/:id/commands', (req, res) => {
     const id = req.params.id;
     const t = now();
+    checkOwner(req, st.getClient.get(id));
     const cmds = db.transaction(() => {
       if (!st.getClient.get(id)) return [];
       st.touchClient.run(t, id);
@@ -411,6 +426,7 @@ function createApp({
   app.post('/api/commands/:id/ack', (req, res) => {
     const c = st.getCommand.get(Number(req.params.id));
     if (!c) throw httpError(404, 'unknown command');
+    checkOwner(req, st.getClient.get(c.client_id));
     const b = req.body || {};
     const ok = b.ok !== false;
     const t = now();
@@ -427,6 +443,7 @@ function createApp({
   app.post('/api/clients/:id/offline', (req, res, next) => {
     const client = st.getClient.get(req.params.id);
     if (!client) return next(httpError(404, 'unknown client'));
+    try { checkOwner(req, client); } catch (e) { return next(e); }
     const tabId = Number(req.query.tabId);
     const commandId = Number(req.query.commandId) || null;
     const name = `${now()}-${crypto.randomBytes(6).toString('hex')}.mhtml`;
@@ -744,7 +761,7 @@ function createApp({
     try { mh = loadMhtml(o, file); } catch (e) { return sendRaw(res, file); }   // not parseable: raw
     const origin = `${req.protocol}://${req.get('host')}`;
     const part = renderPart(mh, index ?? mh.root,
-      (i) => `${origin}/api/offline/${o.id}/res/${i}?token=${encodeURIComponent(token)}`);
+      (i) => `${origin}/api/offline/${o.id}/res/${i}`);
     if (!part) throw httpError(404, 'no such part');
     res.set({
       'Content-Type': part.type,
