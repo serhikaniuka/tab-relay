@@ -5,6 +5,7 @@ const crypto = require('crypto');
 const express = require('express');
 const { parseMhtml, renderPart } = require('./mhtml');
 const { extractDescription, clampDescription, MetaFetcher } = require('./meta');
+const { mhtmlText } = require('./pagetext');
 
 const ONLINE_MS = 30_000;          // client counts as online if seen within this window
 const REDELIVER_MS = 60_000;       // re-send a delivered-but-unacked command after this
@@ -142,6 +143,11 @@ function createApp({
              OR (c.dep_mode = 'finish' AND d.status IN ('failed', 'cancelled')))
       ORDER BY c.id`),
     markDelivered: db.prepare("UPDATE commands SET status='delivered', delivered_at=? WHERE id=?"),
+    // A capture in progress: each upload pushes back redelivery, so a long capture isn't handed out twice.
+    heartbeat: db.prepare("UPDATE commands SET delivered_at=? WHERE id=? AND status='delivered'"),
+    // Tabs of a capture command that already have a copy uploaded since the command was created.
+    capturedTabs: db.prepare(`SELECT DISTINCT tab_id FROM offline_pages
+      WHERE client_id = ? AND created_at >= ? AND tab_id IS NOT NULL`),
     ackCommand: db.prepare('UPDATE commands SET status=?, acked_at=?, result=? WHERE id=?'),
     cancelDependents: db.prepare(`UPDATE commands SET status='cancelled', acked_at=?, result=?
       WHERE depends_on = ? AND dep_mode = 'success' AND status IN ('pending','delivered')`),
@@ -167,6 +173,10 @@ function createApp({
     getArchive: db.prepare('SELECT * FROM archive_items WHERE id = ?'),
     delArchive: db.prepare('DELETE FROM archive_items WHERE id = ?'),
     linkArchiveOffline: db.prepare('UPDATE archive_items SET offline_id = ? WHERE id = ?'),
+    putText: db.prepare(`INSERT OR REPLACE INTO page_text (offline_id, chars, text, extracted_at) VALUES (?, ?, ?, ?)`),
+    getText: db.prepare('SELECT * FROM page_text WHERE offline_id = ?'),
+    withoutText: db.prepare(`SELECT o.id, o.file FROM offline_pages o LEFT JOIN page_text t ON t.offline_id = o.id
+      WHERE t.offline_id IS NULL ORDER BY o.id`),
     insOffline: db.prepare(`INSERT INTO offline_pages
       (client_id, machine, profile_email, profile_label, tab_id, url, title, fav_icon_url, file, size, created_at)
       VALUES (@client_id, @machine, @profile_email, @profile_label, @tab_id, @url, @title, @fav_icon_url, @file,
@@ -351,6 +361,35 @@ function createApp({
     }
   }
 
+  // ---------- page text ----------
+
+  function storeText(offlineId, mh) {
+    let text = '';
+    try { text = mhtmlText(mh); } catch (e) { /* unreadable: stored as empty */ }
+    st.putText.run(offlineId, text.length, text, now());
+  }
+
+  // Copies saved before text extraction existed (or whose extraction was interrupted) get their text
+  // in the background, one per tick, so startup and requests aren't held up.
+  function backfillText() {
+    const todo = st.withoutText.all();
+    return new Promise((resolve) => {
+      const step = () => {
+        const o = todo.shift();
+        if (!o) return resolve();
+        try {
+          const file = path.join(offlineDir, o.file);
+          if (st.getOffline.get(o.id) && fs.existsSync(file)) storeText(o.id, parseMhtml(fs.readFileSync(file)));
+        } catch (e) {
+          st.putText.run(o.id, 0, '', now());   // not a parseable archive: don't retry forever
+        }
+        setImmediate(step);
+      };
+      setImmediate(step);
+    });
+  }
+  app.locals.textBackfill = backfillText();
+
   // ---------- extension endpoints ----------
 
   // Full state push: replaces stored windows/tabs for this client.
@@ -420,7 +459,7 @@ function createApp({
       for (const r of rows) st.markDelivered.run(t, r.id);
       return rows;
     })();
-    res.json({ commands: cmds.map((c) => ({ id: c.id, type: c.type, payload: JSON.parse(c.payload) })) });
+    res.json({ commands: cmds.map((c) => ({ id: c.id, type: c.type, payload: commandPayload(c) })) });
   });
 
   app.post('/api/commands/:id/ack', (req, res) => {
@@ -437,6 +476,17 @@ function createApp({
     })();
     res.json({ ok: true });
   });
+
+  // A capture handed out again (the extension's worker was restarted mid-way) lists only the tabs that
+  // have no copy yet, so it resumes instead of starting over.
+  function commandPayload(c) {
+    const p = JSON.parse(c.payload);
+    if (c.type === 'capture' && c.delivered_at && Array.isArray(p.tabIds)) {
+      const done = new Set(st.capturedTabs.all(c.client_id, c.created_at).map((r) => r.tab_id));
+      if (done.size) p.tabIds = p.tabIds.filter((tid) => !done.has(tid));
+    }
+    return p;
+  }
 
   // Upload an MHTML capture. Body = raw MHTML; query: tabId, commandId; headers X-Tab-Url / X-Tab-Title
   // (URI-encoded). Streamed to disk with a size cap.
@@ -492,17 +542,21 @@ function createApp({
           if (cmd && cmd.type === 'capture' && cmd.client_id === client.id) {
             const archiveId = JSON.parse(cmd.payload).archiveMap?.[tabId];
             if (archiveId) st.linkArchiveOffline.run(offlineId, archiveId);
+            st.heartbeat.run(now(), cmd.id);
           }
           return offlineId;
         })();
-        // The capture's HTML can provide a description if the page had none yet.
+        // The capture's HTML gives the page's plain text (for search) and, if the page had none yet, a description.
         try {
           const mh = parseMhtml(fs.readFileSync(path.join(offlineDir, name)));
+          storeText(id, mh);
           const root = mh.parts[mh.root];
           const d = extractDescription(new TextDecoder(root.charset || 'utf-8').decode(root.body));
           const url = decodeHeader(req.get('x-tab-url'), 8192) || tab?.url || mh.url;
           if (d && url) st.metaFallback.run({ url, d, source: 'mhtml', now: now() });
-        } catch (e) { /* not a parseable capture: no description */ }
+        } catch (e) {
+          st.putText.run(id, 0, '', now());   // not a parseable capture: no text, no description
+        }
         res.status(201).json({ id, size });
       } catch (e) {
         fail(e);
@@ -675,7 +729,9 @@ function createApp({
         const tabIds = tabs.map((x) => x.tab_id);
         let dep = null;
         if (b.offline) {
-          dep = enqueue(clientId, 'capture', { tabIds, archiveMap });
+          // closeEach: the extension closes every tab as soon as its copy is uploaded; the close command
+          // below then only catches the tabs whose capture failed.
+          dep = enqueue(clientId, 'capture', { tabIds, archiveMap, closeEach: true });
           commands.push(dep);
         }
         commands.push(enqueue(clientId, 'close', { tabIds, reason: 'archive' }, dep, 'finish'));
@@ -740,6 +796,15 @@ function createApp({
     if (!fs.existsSync(file)) throw httpError(410, 'offline file is missing on disk');
     return { o, file };
   }
+
+  // Plain text of a copy, as stored for search.
+  app.get('/api/offline/:id/text', (req, res) => {
+    const o = st.getOffline.get(Number(req.params.id));
+    if (!o) throw httpError(404, 'unknown offline copy');
+    const t = st.getText.get(o.id);
+    if (!t) throw httpError(404, 'no text extracted for this copy');
+    res.json({ id: o.id, url: o.url, title: o.title, chars: t.chars, extractedAt: t.extracted_at, text: t.text });
+  });
 
   // Small cache of parsed archives (a page view pulls many sub-resources).
   const parsed = new Map();

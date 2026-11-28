@@ -54,6 +54,9 @@ Removing a client cancels or detaches other clients' commands that depend on it.
 Command types: `open`, `close`, `capture`. UI actions (`/api/actions/*`, `/api/archive/*`) are translated into these commands server-side.
 
 **Offline copies.** The extension captures with `chrome.pageCapture.saveAsMHTML` and streams the raw body to `POST /api/clients/:id/offline` (capped by `MAX_OFFLINE_MB`). Files go to `server/data/offline/` and metadata to SQLite. Chrome won't render MHTML served over http(s), so `server/src/mhtml.js` unpacks the archive and `/api/offline/:id/view` serves the HTML, with its parts at `/res/:n`. The view is sandboxed by CSP (`script-src 'none'`).
+- **Archive + offline** puts `closeEach` in the capture payload: the extension closes each tab right after its upload. The `close` command (`dep_mode = 'finish'`) only catches failed captures.
+- **Uploads keep a capture alive:** each upload pushes back the capture's `delivered_at`. If the command is re-sent anyway (the MV3 worker was killed), `commandPayload()` lists only the tabs without a copy uploaded since the command was created, so the capture resumes instead of starting over.
+- **Text for search:** each copy's plain text goes to `page_text` (`src/pagetext.js`), keyed by `offline_id`, `ON DELETE CASCADE`. `backfillText()` fills it for older copies at startup, one per tick.
 
 **Page descriptions** (`page_meta` table, keyed by URL):
 1. The extension reads them via `chrome.scripting.executeScript` and sends them with the state push. These always win.

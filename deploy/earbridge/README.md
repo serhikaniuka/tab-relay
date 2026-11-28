@@ -9,7 +9,8 @@ tunnel (`mount-earbridge-projects.sh tunnel`), as `https://tab-relay:8643`.
 | Node.js 22 (official arm64 tarball, SHA256-checked) | `/opt/node` → `/opt/node-v22.*-linux-arm64` |
 | Code (`server/` only, `npm ci --omit=dev`), owned by root | `/opt/tab-relay/server` |
 | Database, offline copies | `/srv/earbridge/tab-relay/data/` (user `tabrelay`, mode 700) |
-| TLS (`~/.tab-relay-pki/deploy/`) | `/srv/earbridge/tab-relay/tls/` (mode 600) |
+| TLS: `server.crt`, `clients-ca.pem`, `revoked.txt` from `~/.tab-relay-pki/deploy/`; `server.key` exists only here | `/srv/earbridge/tab-relay/tls/` (mode 600) |
+| Offline PKI keys: `root-ca.key`, `client-ca.key`, archive copy of `server.key` | `/srv/earbridge/keys/tab-relay-ca/` (root, 600) |
 | systemd unit (hardened, user `tabrelay`, 127.0.0.1:8643) | `/etc/systemd/system/tab-relay.service` ← `tab-relay.service` |
 | Start after vault unlock / stop before lock | `/etc/earbridge/vault.d/{unlock,lock}.d/50-tab-relay` ← `vault-*-50-tab-relay` |
 

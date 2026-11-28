@@ -49,6 +49,7 @@ The steps refuse to overwrite existing keys unless `FORCE=1` is set. `deploy/` a
 
 **Where the private keys live:**
 - **CA keys** are kept offline, in the EarBridge vault at `/srv/earbridge/keys/tab-relay-ca/root-ca.key` and `client-ca.key` (root only, mode 600, covered by the restic backup). Only the certificates stay in `~/.tab-relay-pki`. To issue a certificate, copy the needed key back for that one step and delete it afterwards. The scripts print the exact commands when the key is missing.
+- **The server key** lives only on the server: in the EarBridge vault at `/srv/earbridge/tab-relay/tls/server.key`, the working copy, plus an archive copy in `keys/tab-relay-ca/server.key`. When you re-issue the server cert, `02-make-server-cert.sh` makes a new key on the Mac. Deploy it, then delete `server/server.key` and `deploy/server.key`.
 - **A browser's client key** lives only in that machine's certificate store (macOS Keychain / NSS). After importing `client.p12`, delete `client.key`, `client.p12` and `p12-password.txt`.
 - On macOS, allow Google Chrome to use the key with **Always Allow**. The permission is tied to Chrome's code signature (Team ID `EQHXZ8M8AV`), so any other program still gets a password prompt.
 
@@ -173,9 +174,10 @@ Open `https://tab-relay:8643/`, or click the extension's toolbar icon. There is 
 - **Open on target** opens copies of the selected tabs on the target.
 - **Move to target** opens the tabs on the target. The source tabs close only after the target confirms that every tab opened.
 - **Drag and drop:** drag a tab, window, profile or machine onto another profile (or onto a machine that has only one profile) to move it there. Hold **Ctrl** (or Alt) while dropping to copy instead. If you drag a selected tab, the whole selection goes with it.
-- **Archive** closes the tabs on their source and keeps them in the **Archive** section of the tree, grouped by source machine → profile → date.
-- **Archive + save offline** captures each page first, then archives it and closes it. If a page can't be captured (e.g. `chrome://` pages), it is still archived, just without a copy.
-- **Save offline** captures the pages as MHTML (`chrome.pageCapture`) and stores them on the server. The tabs stay open.
+- **Archive** moves the URLs (with title, icon, description, source and date) to the **Archive** section and closes the tabs to free memory. It is instant. The archive is grouped by source machine → profile → date.
+- **Save offline** captures the pages as MHTML (`chrome.pageCapture`) and stores them on the server, to read later and, eventually, search. The tabs stay open. This takes about 5–15 s per page, because discarded tabs are reloaded first.
+- **Archive + save offline** does both, one tab at a time: capture, upload, then close that tab right away. If a page can't be captured (e.g. `chrome://` pages), it is still archived, just without a copy, and closed at the end.
+  - If Chrome restarts the extension's worker mid-way, the capture resumes with the tabs that have no copy yet; nothing is captured twice.
 - **Delete** closes the tabs without archiving them, after a confirmation.
 - **Save snapshot** stores the selected tabs (URL, title, pinned state, source). Snapshots are listed on the right. **Restore** opens a snapshot in a new window on the chosen client.
 - Tabs waiting to be closed are greyed out and marked *moving…*, *archiving…* or *closing…*.
@@ -192,6 +194,14 @@ Open `https://tab-relay:8643/`, or click the extension's toolbar icon. There is 
   - **⬇**: download the `.mhtml` file
   - **✕**: delete the copy
 - Copies stay readable after the tab is closed or the site goes down. They are only removed when you delete them.
+- **What a copy holds:** the page as it was rendered at capture time: its HTML, CSS and loaded images, without scripts.
+  - Media streams aren't included. A YouTube copy has the title, channel, description and the comments loaded so far, but no video.
+  - Lazy-loaded images that were never scrolled into view are missing.
+- **Text for search:** when a copy is uploaded, the server extracts its plain text and stores it in the `page_text` table (`GET /api/offline/:id/text`).
+  - Scripts, styles, navigation and footers are dropped, and each block becomes one line.
+  - Older copies get their text in the background when the server starts.
+  - Pages drawn entirely by scripts (e.g. Telegram Web), PDFs and some sign-in pages have no extractable text.
+  - Full-text search over this table (e.g. SQLite FTS5) is planned.
 - Chrome won't display MHTML loaded over http(s); it always downloads it. So the server unpacks the archive: the reader view serves the saved HTML, and its images, CSS and frames come from the same copy. Scripts are disabled (`CSP: sandbox; script-src 'none'`). The downloaded `.mhtml` opens in Chrome as a file.
 
 **Other**
@@ -250,6 +260,7 @@ No AI service is involved; descriptions come from the pages themselves.
 | `GET /api/whoami` | `{auth: 'mtls', name}`: the name (CN) of the caller's client certificate |
 | `GET /api/meta?url=` | the stored description for a URL (source: page / fetch / mhtml, last fetch error) |
 | `GET /api/offline/:id/view` · `/res/:n` · `/raw` · `/download` | reader view, its parts, raw `multipart/related`, download |
+| `GET /api/offline/:id/text` | the copy's extracted plain text `{id, url, title, chars, extractedAt, text}` |
 | `DELETE /api/offline/:id` | delete an offline copy |
 | `POST /api/commands` | raw command `{clientId, type:'open', urls, newWindow}` or `{clientId, type:'close', tabIds}` |
 | `GET /api/commands` | recent commands and their status |

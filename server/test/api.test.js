@@ -421,6 +421,22 @@ test('offline view falls back to the raw file when it is not a parseable archive
   assert.equal((await api('DELETE', `/api/offline/${up.body.id}`)).status, 200);
 });
 
+test('each uploaded copy gets its plain text stored for search, and loses it when deleted', async () => {
+  const up = await upload('mac-1', { tabId: 100 });
+  let t = await api('GET', `/api/offline/${up.body.id}/text`);
+  assert.equal(t.status, 200);
+  assert.equal(t.body.text, 'Hello offline ü\nnext');
+  assert.equal(t.body.chars, t.body.text.length);
+  assert.equal(t.body.url, 'https://example.com/a');
+
+  const bad = await upload('mac-1', { tabId: 101 }, 'just some bytes');
+  assert.equal((await api('GET', `/api/offline/${bad.body.id}/text`)).body.chars, 0);
+
+  for (const id of [up.body.id, bad.body.id]) assert.equal((await api('DELETE', `/api/offline/${id}`)).status, 200);
+  t = await api('GET', `/api/offline/${up.body.id}/text`);
+  assert.equal(t.status, 404);
+});
+
 test('save offline action, size limit, and deleting copies', async () => {
   const r = await api('POST', '/api/actions/offline', { tabs: [{ clientId: 'mac-1', tabId: 100 }, { clientId: 'dev-1', tabId: 100 }] });
   assert.equal(r.status, 201);
@@ -559,4 +575,37 @@ test('POST /api/clients/prune removes only offline clients older than N days', a
   r = await api('POST', '/api/clients/prune', { olderThanDays: 0 });   // every offline client
   assert.deepEqual(r.body.removed.map((c) => c.id), ['fresh-1']);
   assert.deepEqual((await api('GET', '/api/tree')).body.clients.map((c) => c.id), ['live-1']);
+});
+
+test('archive + offline: tabs close one by one; uploads keep the capture alive; a re-sent capture resumes', async () => {
+  await api('POST', '/api/clients/res-1/state', state('Resume', '', [
+    { url: 'https://r/1' }, { url: 'https://r/2' }, { url: 'https://r/3' },
+  ]));
+  const r = await api('POST', '/api/actions/archive', { offline: true, tabs: [100, 101, 102].map((tabId) => ({ clientId: 'res-1', tabId })) });
+  const [captureId] = r.body.commands;
+
+  let cmds = (await api('GET', '/api/clients/res-1/commands')).body.commands;
+  assert.equal(cmds[0].payload.closeEach, true, 'the extension closes each tab right after its upload');
+  assert.deepEqual(cmds[0].payload.tabIds, [100, 101, 102]);
+
+  // Uploads during a long capture push redelivery back: not handed out again while it progresses.
+  clock += REDELIVER_MS - 1000;
+  assert.equal((await upload('res-1', { tabId: 100, commandId: captureId })).status, 201);
+  clock += REDELIVER_MS - 1000;
+  assert.deepEqual((await api('GET', '/api/clients/res-1/commands')).body.commands, [], 'not re-sent while uploads arrive');
+
+  // The worker dies after tab 101: once redelivery is due, only the tabs without a copy come back.
+  assert.equal((await upload('res-1', { tabId: 101, commandId: captureId })).status, 201);
+  clock += REDELIVER_MS + 1000;
+  cmds = (await api('GET', '/api/clients/res-1/commands')).body.commands;
+  assert.deepEqual(cmds.map((c) => [c.id, c.payload.tabIds]), [[captureId, [102]]]);
+
+  assert.equal((await upload('res-1', { tabId: 102, commandId: captureId })).status, 201);
+  await drain('res-1');
+  const linked = (await api('GET', '/api/archive')).body.items.filter((a) => r.body.archived.includes(a.id));
+  assert.equal(linked.filter((a) => a.offline).length, 3, 'every archive item got its copy');
+
+  // Leave nothing behind for other tests.
+  assert.equal((await api('POST', '/api/archive/delete', { ids: r.body.archived })).status, 200);
+  assert.equal((await api('DELETE', '/api/clients/res-1')).status, 200);
 });

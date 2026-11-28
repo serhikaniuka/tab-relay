@@ -272,3 +272,10 @@ Data locations (all git-ignored):
 ### 2026-11-28: private keys taken off the Mac
 - This Mac's client key now lives only in the login Keychain: `client.key`, `client.p12` and `p12-password.txt` were deleted from `~/.tab-relay-pki`. Chrome may use the key without a prompt ("Always Allow", tied to Chrome's code signature).
 - The root and client CA keys were moved into the EarBridge vault (`/srv/earbridge/keys/tab-relay-ca/`, root, 600, in the restic backup; SHA-256 verified before deleting them from the Mac). The `pki/` scripts now say how to bring a CA key back for a single signing step.
+- The server's private key was removed from the Mac too. It lives only in the EarBridge vault: the working copy in `tab-relay/tls/` and an archive copy in `keys/tab-relay-ca/`, both verified. `pki/common.sh` `bundle()` no longer needs it to be present.
+
+### 2026-11-28: archive + offline one tab at a time; page text for search
+- **Problem:** "Archive + save offline" on 73 tabs never finished. The MV3 worker was restarted mid-capture, the server re-sent the whole command, and the extension started again from the first tab, so 30 duplicate copies (100 MB) piled up.
+- **Fix: each tab on its own.** The extension (0.5.1) captures, uploads and closes each tab in turn (`closeEach`). Each upload keeps the command from being re-sent. A re-sent capture lists only the tabs that have no copy yet. The duplicates were removed on EarBridge, keeping every copy the archive links to.
+- **Page text:** the server stores each copy's plain text in the new table `page_text` (`src/pagetext.js`, `GET /api/offline/:id/text`) as a basis for full-text search. Existing copies were filled in at startup: 69 copies, 524 K characters; 7 have no text (Telegram Web, Apple sign-in pages, a PDF).
+- **Tests:** 45 server tests and the e2e pass. **Reload the extension** (0.5.1).

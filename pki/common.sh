@@ -66,8 +66,9 @@ bundle() {
   mkdir -p "$d"
   if [ -f "$PKI_DIR/server/server.crt" ] && [ -f "$PKI_DIR/root/ca.crt" ]; then
     cat "$PKI_DIR/server/server.crt" "$PKI_DIR/root/ca.crt" > "$d/server.crt"
-    cp "$PKI_DIR/server/server.key" "$d/server.key"
   fi
+  # The server key is kept only on the server (EarBridge vault) once deployed; copy it while it is here.
+  if [ -f "$PKI_DIR/server/server.key" ]; then cp "$PKI_DIR/server/server.key" "$d/server.key"; fi
   if [ -f "$PKI_DIR/client-ca/ca.crt" ] && [ -f "$PKI_DIR/root/ca.crt" ]; then
     cat "$PKI_DIR/client-ca/ca.crt" "$PKI_DIR/root/ca.crt" > "$d/clients-ca.pem"
   fi

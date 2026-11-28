@@ -95,6 +95,14 @@ CREATE TABLE IF NOT EXISTS page_meta (
   fetch_error        TEXT
 );
 
+-- Plain text of each offline copy (src/pagetext.js), for full-text search. Deleted with the copy.
+CREATE TABLE IF NOT EXISTS page_text (
+  offline_id   INTEGER PRIMARY KEY REFERENCES offline_pages(id) ON DELETE CASCADE,
+  chars        INTEGER NOT NULL,
+  text         TEXT NOT NULL,
+  extracted_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS snapshots (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   name       TEXT NOT NULL,

@@ -373,7 +373,9 @@ async function uploadCapture(cfg, clientId, cmdId, tab, body) {
   }
 }
 
-// payload: {tabIds:[...], archiveMap?}. Captures each tab as MHTML and uploads it.
+// payload: {tabIds:[...], archiveMap?, closeEach?}. Captures each tab as MHTML and uploads it, one by one.
+// If the worker is restarted mid-way, the server hands the command out again with only the tabs that
+// have no copy yet.
 async function execCapture(cmd, cfg, clientId) {
   const saved = [];
   const errors = [];
@@ -395,6 +397,8 @@ async function execCapture(cmd, cfg, clientId) {
           }
         }
         saved.push({ tabId, id: r.id, size: r.size });
+        // Archive + offline: close each tab as soon as its copy is on the server.
+        if (cmd.payload.closeEach) await chrome.tabs.remove(tabId).catch(() => {});
       } catch (e) {
         errors.push({ tabId, error: e.message });
       }
